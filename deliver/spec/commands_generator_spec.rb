@@ -237,6 +237,50 @@ describe Deliver::CommandsGenerator do
       Deliver::CommandsGenerator.start
     end
 
+    it "downloads the live version with use_live_version" do
+      stub_commander_runner_args(['download_metadata', '--app_identifier', 'abcd', '-m', 'metadata/path', '--force', '--use_live_version', 'true'])
+      live_version = double('live version', version_string: "0.9.0")
+
+      fake_app = +"fake_app"
+      allow(fake_app).to receive(:get_latest_app_store_version).and_return(latest_version)
+      expect(fake_app).to receive(:get_live_app_store_version).and_return(live_version)
+      expect(Deliver::Runner).to receive(:new) { Deliver.cache[:app] = fake_app }
+
+      fake_setup = +"fake_setup"
+      expect(Deliver::Setup).to receive(:new).and_return(fake_setup)
+      expect(fake_setup).to receive(:generate_metadata_files) do |app, version|
+        expect(version).to eq(live_version)
+      end
+
+      Deliver::CommandsGenerator.start
+    end
+
+    it "fails clearly with use_live_version when there is no live version" do
+      stub_commander_runner_args(['download_metadata', '--app_identifier', 'abcd', '-m', 'metadata/path', '--force', '--use_live_version', 'true'])
+
+      fake_app = +"fake_app"
+      allow(fake_app).to receive(:get_latest_app_store_version).and_return(latest_version)
+      expect(fake_app).to receive(:get_live_app_store_version).and_return(nil)
+      expect(Deliver::Runner).to receive(:new) { Deliver.cache[:app] = fake_app }
+      expect(Deliver::Setup).not_to receive(:new)
+
+      expect do
+        Deliver::CommandsGenerator.start
+      end.to raise_error(SystemExit, /Could not find a live version on App Store Connect/)
+    end
+
+    it "says why it does not download when it cannot overwrite" do
+      stub_commander_runner_args(['download_metadata', '--app_identifier', 'abcd', '-m', 'metadata/path'])
+      allow(FastlaneCore::UI).to receive(:interactive?).and_return(false)
+      allow(FastlaneCore::UI).to receive(:message)
+
+      expect(Deliver::Runner).to receive(:new)
+      expect(FastlaneCore::UI).to receive(:message).with("Will not overwrite existing metadata (answered no, or tty not detected). To override: use --force option")
+      expect(Deliver::Setup).not_to receive(:new)
+
+      Deliver::CommandsGenerator.start
+    end
+
     describe "force overwriting metadata" do
       it "forces overwriting metadata if force is set" do
         options = FastlaneCore::Configuration.create(Deliver::Options.available_options, {
@@ -248,6 +292,13 @@ describe Deliver::CommandsGenerator do
       it "forces overwriting metadata if DELIVER_FORCE_OVERWRITE is set" do
         FastlaneSpec::Env.with_env_values('DELIVER_FORCE_OVERWRITE' => '1') do
           expect(Deliver::CommandsGenerator.force_overwrite_metadata?({}, "an/ignored/path")).to be_truthy
+        end
+      end
+
+      it "does not force overwriting metadata if DELIVER_FORCE_OVERWRITE is false" do
+        expect(UI).to receive(:interactive?).and_return(false)
+        FastlaneSpec::Env.with_env_values('DELIVER_FORCE_OVERWRITE' => 'false') do
+          expect(Deliver::CommandsGenerator.force_overwrite_metadata?({}, "an/ignored/path")).to be_falsy
         end
       end
 

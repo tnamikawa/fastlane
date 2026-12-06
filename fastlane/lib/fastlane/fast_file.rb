@@ -150,8 +150,8 @@ module Fastlane
     end
 
     # Is used to look if the method is implemented as an action
-    def method_missing(method_sym, *arguments, &_block)
-      self.runner.trigger_action_by_name(method_sym, nil, false, *arguments)
+    def method_missing(method_sym, *arguments, &block)
+      self.runner.trigger_action_by_name(method_sym, nil, false, *arguments, &block)
     end
 
     #####################################################
@@ -358,7 +358,8 @@ module Fastlane
                 current_tag = nil
               end
 
-              if current_tag != version
+              # A fresh `--no-checkout` clone is already at the tag but has no files yet
+              if current_tag != checkout_param || !File.exist?(File.join(clone_folder, path))
                 Actions.sh("cd #{clone_folder.shellescape} && git checkout #{checkout_param.shellescape} #{checkout_path}")
               end
             end
