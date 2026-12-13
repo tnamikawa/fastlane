@@ -253,6 +253,40 @@ describe Spaceship::ConnectAPI::App do
     end
   end
 
+  describe "paging" do
+    let(:app) { Spaceship::ConnectAPI::App.new("123456789", []) }
+    let(:client) { double("client") }
+
+    # A response with `count` builds numbered from `first`, linking to `next_url` when given
+    def page(first, count, next_url: nil)
+      data = (first...(first + count)).map { |i| { "type" => "builds", "id" => i.to_s, "attributes" => {} } }
+      body = { "data" => data, "links" => next_url ? { "next" => next_url } : {} }
+      Spaceship::ConnectAPI::Response.new(body: body, client: client)
+    end
+
+    it "returns at most limit builds, without reading further pages" do
+      expect(client).to receive(:get_builds).with(hash_including(limit: 3)).and_return(page(1, 3, next_url: "page2"))
+      expect(client).not_to receive(:get)
+
+      expect(app.get_builds(client: client, limit: 3).map(&:id)).to eq(%w(1 2 3))
+    end
+
+    it "reads every page of 200 builds when no limit is given" do
+      expect(client).to receive(:get_builds).with(hash_including(limit: 200)).and_return(page(1, 200, next_url: "page2"))
+      expect(client).to receive(:get).with("page2").and_return(page(201, 5))
+
+      expect(app.get_builds(client: client).count).to eq(205)
+    end
+
+    it "reads the next pages for a limit above 200" do
+      expect(client).to receive(:get_app_store_versions).with(hash_including(limit: 200)).and_return(page(1, 200, next_url: "page2"))
+      expect(client).to receive(:get).with("page2").and_return(page(201, 200, next_url: "page3"))
+      expect(client).not_to receive(:get).with("page3")
+
+      expect(app.get_app_store_versions(client: client, limit: 250).count).to eq(250)
+    end
+  end
+
   describe("#get_app_availabilities") do
     it('gets app availabilities when app is ready for distribution') do
       ConnectAPIStubbing::Tunes.stub_get_app_availabilities_ready_for_distribution
@@ -280,6 +314,66 @@ describe Spaceship::ConnectAPI::App do
       expect(availabilities.territory_availabilities[1].available).to be(false)
       expect(availabilities.territory_availabilities[0].contentStatuses).to eq(["CANNOT_SELL"])
       expect(availabilities.territory_availabilities[1].contentStatuses).to eq(["CANNOT_SELL"])
+    end
+  end
+
+  describe("regulated medical device declaration") do
+    let(:app) { Spaceship::ConnectAPI::App.new("123456789", []) }
+    let(:form_url) { "#{ConnectAPIStubbing::Tunes::COMPLIANCE_FORM_ACCOUNT_URL}/contents/123456789/requirements/#{ConnectAPIStubbing::Tunes::COMPLIANCE_REQUIREMENT_ID}/forms" }
+
+    it('fetches the requirement and the declaration') do
+      ConnectAPIStubbing::Tunes.stub_get_compliance_requirements
+      ConnectAPIStubbing::Tunes.stub_get_compliance_requirement_form(declaration: "no")
+
+      requirement = app.fetch_regulated_medical_device_requirement
+      expect(requirement["id"]).to eq(ConnectAPIStubbing::Tunes::COMPLIANCE_REQUIREMENT_ID)
+      expect(requirement["status"]).to eq("COLLECTED")
+      expect(app.fetch_regulated_medical_device_declaration).to eq("no")
+    end
+
+    it('does nothing when Apple does not ask this app') do
+      ConnectAPIStubbing::Tunes.stub_get_compliance_requirements(required: false)
+      ConnectAPIStubbing::Tunes.stub_post_compliance_requirement_form
+
+      expect(app.fetch_regulated_medical_device_requirement).to be_nil
+      expect(app.fetch_regulated_medical_device_declaration).to be_nil
+      expect(app.declare_not_regulated_medical_device).to eq(false)
+      expect(WebMock).not_to(have_requested(:post, form_url))
+    end
+
+    it('answers "no" for every region, like the web UI, when the form has no answer yet') do
+      ConnectAPIStubbing::Tunes.stub_get_compliance_requirements
+      ConnectAPIStubbing::Tunes.stub_get_compliance_requirement_form(declaration: nil)
+      ConnectAPIStubbing::Tunes.stub_post_compliance_requirement_form
+
+      expect(app.declare_not_regulated_medical_device).to eq(true)
+      expect(WebMock).to have_requested(:post, form_url).with(body: {
+        accountId: "12345678-1234-1234-1234-123456789012",
+        contentId: "123456789",
+        requirementId: ConnectAPIStubbing::Tunes::COMPLIANCE_REQUIREMENT_ID,
+        requirementName: "MEDICAL_DEVICE",
+        formId: "11111111-2222-3333-4444-555555555555",
+        countriesOrRegions: ["EEA", "GBR", "USA"],
+        medicalDeviceData: { declaration: "no" }
+      })
+    end
+
+    it('leaves an existing "no" alone') do
+      ConnectAPIStubbing::Tunes.stub_get_compliance_requirements
+      ConnectAPIStubbing::Tunes.stub_get_compliance_requirement_form(declaration: "no")
+      ConnectAPIStubbing::Tunes.stub_post_compliance_requirement_form
+
+      expect(app.declare_not_regulated_medical_device).to eq(false)
+      expect(WebMock).not_to(have_requested(:post, form_url))
+    end
+
+    it('never overwrites a "yes"') do
+      ConnectAPIStubbing::Tunes.stub_get_compliance_requirements
+      ConnectAPIStubbing::Tunes.stub_get_compliance_requirement_form(declaration: "yes")
+      ConnectAPIStubbing::Tunes.stub_post_compliance_requirement_form
+
+      expect { app.declare_not_regulated_medical_device }.to raise_error(Spaceship::ConnectAPI::RegulatedMedicalDeviceDeclaredError, /declared a regulated medical device/)
+      expect(WebMock).not_to(have_requested(:post, form_url))
     end
   end
 end

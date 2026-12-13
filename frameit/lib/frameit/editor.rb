@@ -1,4 +1,5 @@
 require 'mini_magick'
+require_relative 'convert'
 
 require_relative 'template_finder'
 require_relative 'trim_box'
@@ -94,8 +95,7 @@ module Frameit
 
     def store_result
       output_path = screenshot.output_path
-      # Without the date and time chunks, framing the same screenshot again writes the same file
-      image.format("png") { |convert| convert.define("png:exclude-chunks=date,time") } unless @rendered
+      image.format("png") { |convert| Frameit::Image::PNG_WITHOUT_DATES.each { |arg| convert << arg } } unless @rendered
       image.write(output_path)
       Helper.hide_loading_indicator
       UI.success("Added frame: '#{File.expand_path(output_path)}'")
@@ -121,8 +121,8 @@ module Frameit
       rounded_corners = ["iphone-14", "iphone14", "iphone-16", "iphone16", "iphone-17", "iphone17"].any? { |id| screenshot.device.id.to_s.include?(id) }
 
       # MIFF, as only the next command reads it: ImageMagick writes it ten times faster than a PNG
-      @image = Frameit::Image.create(".miff", false) do |tempfile|
-        MiniMagick::Tool::Convert.new do |c|
+      @image = Frameit::Image.create(".miff") do |tempfile|
+        Frameit::Convert.new do |c|
           c << frame.path
           @frame_operations.each { |option, value| c << option << value }
           c.rotate(-rotation) unless rotation.zero?
@@ -154,8 +154,8 @@ module Frameit
     # The size of the screenshot as turned above: a landscape one is in portrait by now
     def rounded_corners_mask(width, height)
       Editor.reusable_image([:rounded_corners_mask, width, height]) do
-        Frameit::Image.create(".miff", false) do |tempfile|
-          MiniMagick::Tool::Convert.new do |c|
+        Frameit::Image.create(".miff") do |tempfile|
+          Frameit::Convert.new do |c|
             c.size("#{width}x#{height}")
             c.canvas('none')
             c.draw("roundrectangle 0,0,#{width},#{height},100,100")
@@ -328,13 +328,15 @@ module Frameit
     def generate_background
       path = @config['background']
       width, height = screenshot.size
+      return Canvas.new(Editor.reusable_image([:background, path, width, height]) { draw_background(path, width, height) }) if ConfigParser.generated_background?(path)
+
       stat = File.exist?(path) && File.stat(path)
       background = Editor.reusable_image([:background, File.expand_path(path), stat && stat.mtime, stat && stat.size, width, height]) do
         image = Frameit::Image.open(path)
         next image if image.height == height
 
-        Frameit::Image.create(".miff", false) do |tempfile|
-          MiniMagick::Tool::Convert.new do |c|
+        Frameit::Image.create(".miff") do |tempfile|
+          Frameit::Convert.new do |c|
             c << image.path
             c.resize("#{width}x#{height}^") # `^` says it should fill area
             c.gravity("center").crop("#{width}x#{height}+0+0").gravity.+ # crop from center
@@ -343,6 +345,17 @@ module Frameit
         end
       end
       Canvas.new(background)
+    end
+
+    # The color or gradient of `background`, drawn by ImageMagick at the size of the screenshot
+    def draw_background(background, width, height)
+      Frameit::Image.create(".miff") do |tempfile|
+        Frameit::Convert.new do |c|
+          c.size("#{width}x#{height}")
+          c << background
+          c << tempfile.path
+        end
+      end
     end
 
     def put_device_into_background(background)
@@ -374,7 +387,7 @@ module Frameit
 
       rotation = rotation_for_device_orientation
       top, bottom, height = Editor.reusable_image([:frame_margins, @frame_path, rotation]) do
-        output = MiniMagick::Tool::Convert.new do |c|
+        output = Frameit::Convert.new do |c|
           c << @frame_path
           c.rotate(rotation) unless rotation.zero?
           c.alpha("extract").threshold(0) # the frame, without its transparent rows
@@ -567,8 +580,8 @@ module Frameit
 
         if trimmed_size.include?("-")
           # Nothing to trim: keep the whole canvas, with an empty trim box at its far corner
-          text_image = Frameit::Image.create(".png", false) do |tempfile|
-            MiniMagick::Tool::Convert.new { |c| c << empty_path << "-resize" << "#{full_canvas[0]}x#{full_canvas[1]}!" << tempfile.path }
+          text_image = Frameit::Image.create(".png") do |tempfile|
+            Frameit::Convert.new { |c| c << empty_path << "-resize" << "#{full_canvas[0]}x#{full_canvas[1]}!" << tempfile.path }
           end
           trimmed_size = "0x0+#{canvas_size.sub('x', '+')}"
         end
@@ -650,8 +663,8 @@ module Frameit
         current_font = font(key)
         interline_spacing = @config['interline_spacing']
         output = nil
-        text_image = Frameit::Image.create(".png", false) do |tempfile|
-          output = MiniMagick::Tool::Convert.new do |c|
+        text_image = Frameit::Image.create(".png") do |tempfile|
+          output = Frameit::Convert.new do |c|
             c << empty_path
             c.resize("#{canvas[0]}x#{canvas[1]}!") # `!` says it should ignore the ratio
             c.font(current_font) if current_font

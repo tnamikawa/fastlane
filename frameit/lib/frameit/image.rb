@@ -4,6 +4,17 @@ require 'mini_magick'
 module Frameit
   # Reads the size of a PNG or MIFF from its header: MiniMagick asks ImageMagick, which decodes the whole image
   class Image < MiniMagick::Image
+    # Without the date and time chunks, framing the same screenshot again writes the same file.
+    # ImageMagick 6 writes the dates despite the define, unless their properties are removed first.
+    PNG_WITHOUT_DATES = ["+set", "date:create", "+set", "date:modify", "+set", "date:timestamp", "-define", "png:exclude-chunks=date,time"].freeze
+
+    # The image the block writes to a temporary file. mini_magick 4 would check it, which has ImageMagick read it all
+    def self.create(ext = nil, &block)
+      return super(ext, false, &block) if MiniMagick.version < Gem::Version.new("5")
+
+      super
+    end
+
     def width(*args)
       return super if args.any?
 

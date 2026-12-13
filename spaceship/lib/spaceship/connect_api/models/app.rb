@@ -5,6 +5,11 @@ require_relative './build'
 # rubocop:disable Metrics/ClassLength
 module Spaceship
   class ConnectAPI
+    # Raised by App#declare_not_regulated_medical_device when the app is already
+    # declared a regulated medical device: that answer carries regulatory data
+    # only a person should change.
+    class RegulatedMedicalDeviceDeclaredError < StandardError; end
+
     class App
       include Spaceship::ConnectAPI::Model
 
@@ -314,15 +319,11 @@ module Spaceship
         return get_app_store_versions(client: client, filter: filter, includes: includes).first
       end
 
+      # @param limit [Integer, nil] how many versions to return at most; all of them when nil
       def get_app_store_versions(client: nil, filter: {}, includes: Spaceship::ConnectAPI::AppStoreVersion::ESSENTIAL_INCLUDES, limit: nil, sort: nil)
         client ||= Spaceship::ConnectAPI
-        if limit.nil?
-          resps = client.get_app_store_versions(app_id: id, filter: filter, includes: includes, limit: limit, sort: sort).all_pages
-          return resps.flat_map(&:to_models)
-        else
-          resp = client.get_app_store_versions(app_id: id, filter: filter, includes: includes, limit: limit, sort: sort)
-          return resp.to_models
-        end
+        resp = client.get_app_store_versions(app_id: id, filter: filter, includes: includes, limit: Spaceship::ConnectAPI::Response.page_size(limit), sort: sort)
+        return resp.models_up_to(limit)
       end
 
       #
@@ -383,13 +384,14 @@ module Spaceship
       # Builds
       #
 
+      # @param limit [Integer, nil] how many builds to return at most; all of them when nil
       def get_builds(client: nil, filter: {}, includes: nil, limit: nil, sort: nil)
         client ||= Spaceship::ConnectAPI
         filter ||= {}
         filter[:app] = id
 
-        resps = client.get_builds(filter: filter, includes: includes, limit: limit, sort: sort).all_pages
-        return resps.flat_map(&:to_models)
+        resp = client.get_builds(filter: filter, includes: includes, limit: Spaceship::ConnectAPI::Response.page_size(limit), sort: sort)
+        return resp.models_up_to(limit)
       end
 
       def get_build_deliveries(client: nil, filter: {}, includes: nil, limit: nil, sort: nil)
@@ -446,6 +448,60 @@ module Spaceship
         update(attributes: {
           education_discount_type: EducationDiscountType::DISCOUNTED
         })
+      end
+
+      #
+      # Regulated Medical Device declaration
+      # Only available with Apple ID auth
+      #
+
+      REGULATED_MEDICAL_DEVICE_REQUIREMENT = "MEDICAL_DEVICE"
+      # The regions a saved form carries. The form's own option list names the
+      # first one "EU", but saved forms (and the web UI's request) use "EEA".
+      REGULATED_MEDICAL_DEVICE_REGIONS = ["EEA", "GBR", "USA"]
+
+      # The app's MEDICAL_DEVICE compliance requirement as a Hash
+      # ("id", "status" ("COLLECTED" once answered), "dateSigned", ...), or nil
+      # when Apple does not require the declaration for this app.
+      def fetch_regulated_medical_device_requirement(client: nil)
+        client ||= Spaceship::ConnectAPI
+        resp = client.get_compliance_requirements(app_id: id)
+        requirements = (resp.body["requirementData"] || []).flat_map { |data| data["requirements"] || [] }
+        return requirements.find { |requirement| requirement["name"] == REGULATED_MEDICAL_DEVICE_REQUIREMENT }
+      end
+
+      # "no", "yes", or nil when the declaration is not required or not answered yet.
+      # Apple stores the answer lowercase; the form's radio options are "YES" and "NO".
+      def fetch_regulated_medical_device_declaration(client: nil)
+        client ||= Spaceship::ConnectAPI
+        requirement = fetch_regulated_medical_device_requirement(client: client)
+        return nil if requirement.nil?
+
+        resp = client.get_compliance_requirement_form(requirement_id: requirement["id"], app_id: id)
+        return resp.body.dig("data", "medicalDeviceData", "declaration")
+      end
+
+      # Declares that the app is NOT a regulated medical device in any region
+      # Apple asks about (EEA, UK, US). Returns false when there is nothing to do
+      # (not required, or already declared "no"). Never changes a "yes": that
+      # answer carries regulatory data only a person should provide.
+      def declare_not_regulated_medical_device(client: nil)
+        client ||= Spaceship::ConnectAPI
+        requirement = fetch_regulated_medical_device_requirement(client: client)
+        return false if requirement.nil?
+
+        resp = client.get_compliance_requirement_form(requirement_id: requirement["id"], app_id: id)
+        data = resp.body["data"] || {}
+        declaration = data.dig("medicalDeviceData", "declaration")
+        return false if declaration == "no"
+        raise RegulatedMedicalDeviceDeclaredError, "This app is declared a regulated medical device (#{declaration.inspect}); change it in App Store Connect" unless declaration.nil?
+
+        form = data.except("medicalDeviceData").merge(
+          "countriesOrRegions" => REGULATED_MEDICAL_DEVICE_REGIONS,
+          "medicalDeviceData" => (data["medicalDeviceData"] || {}).merge("declaration" => "no")
+        )
+        client.post_compliance_requirement_form(requirement_id: requirement["id"], app_id: id, form: form)
+        return true
       end
 
       #

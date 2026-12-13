@@ -7,7 +7,7 @@ describe Frameit::Canvas do
   let(:commands) { [] }
 
   before do
-    allow_any_instance_of(MiniMagick::Tool::Convert).to receive(:call) { |tool| commands << tool.args.dup && '' }
+    stub_imagemagick(convert: ->(tool) { commands << tool.args.dup && '' })
   end
 
   it "composites the layers in order onto the background in one command" do
@@ -21,6 +21,7 @@ describe Frameit::Canvas do
                                    "background.jpg", "-resize", "1170x2532^",
                                    "(", "title.png", ")", "-compose", "Over", "-geometry", "+85+107", "-composite",
                                    "(", "device.png", ")", "-colorspace", "sRGB", "-compose", "Over", "-geometry", "+85+287", "-composite",
+                                   "+set", "date:create", "+set", "date:modify", "+set", "date:timestamp",
                                    "-define", "png:exclude-chunks=date,time", image.path
                                  ])
   end
