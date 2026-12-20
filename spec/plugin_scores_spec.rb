@@ -60,6 +60,78 @@ describe Fastlane::Internal::Docs::PluginScores::FastlanePluginScore do
     end
   end
 
+  describe ".escape" do
+    it "keeps plain text and turns everything else into character references" do
+      expect(described_class.escape("Upload dSYMs to example.com (v2)")).to eq("Upload dSYMs to example.com (v2)")
+      expect(described_class.escape("<img src=x onerror=alert(1)>")).to eq("&#60;img src=x onerror=alert(1)&#62;")
+      expect(described_class.escape('a" onmouseover="x')).to eq("a&#34; onmouseover=&#34;x")
+      expect(described_class.escape("[x](javascript:alert(1))")).to eq("&#91;x&#93;(javascript:alert(1))")
+      expect(described_class.escape("{!secrets.md!}")).to eq("&#123;&#33;secrets.md&#33;&#125;")
+      expect(described_class.escape("&lt;")).to eq("&#38;lt;")
+    end
+
+    it "puts the text on one line, so it cannot leave the block it is rendered in" do
+      expect(described_class.escape(" one\n\ntwo\t three ")).to eq("one two three")
+      expect(described_class.escape(nil)).to eq("")
+    end
+  end
+
+  describe "#homepage_link" do
+    it "keeps an http(s) homepage" do
+      build_score(plugin_hash("homepage_uri" => "https://example.com/plugin?a=1&b=2")) do |score|
+        expect(score.homepage_link).to eq("https://example.com/plugin?a=1&#38;b=2")
+      end
+      build_score(plugin_hash("homepage_uri" => "http://example.com/plugin")) do |score|
+        expect(score.homepage_link).to eq("http://example.com/plugin")
+      end
+    end
+
+    it "links to RubyGems for any other homepage" do
+      ["javascript:alert(1)", "data:text/html,x", "https://", "not a url", "", nil].each do |homepage|
+        build_score(plugin_hash("homepage_uri" => homepage)) do |score|
+          expect(score.homepage_link).to eq("https://rubygems.org/gems/fastlane-plugin-example")
+        end
+      end
+    end
+  end
+
+  describe "rendering" do
+    def render(score)
+      require "erb"
+      @plugin = score
+      ERB.new(File.read("fastlane/assets/render_plugin.md.erb"), trim_mode: '-').result(binding)
+    end
+
+    it "renders plugin metadata as text" do
+      payload = "<img src=x onerror=alert(1)>\n\n[x](javascript:alert(1)) {!secrets.md!}"
+      hash = plugin_hash(
+        "name" => "fastlane-plugin-\"><script>",
+        "info" => payload,
+        "authors" => payload,
+        "homepage_uri" => "javascript:alert(1)"
+      )
+      build_score(hash) do |score|
+        action = Fastlane::Internal::Docs::PluginScores::FastlanePluginAction
+        score.data[:actions] = [action.new(name: payload, category: payload, description: payload)]
+        rendered = render(score)
+
+        expect(rendered).not_to include("<img", "<script", "[x]", "{!", 'href="javascript')
+        expect(rendered.lines.grep(/onerror/)).to all(match(/\A(> |\s*<td>(<strong>)?|<p class="via-text">via )&#60;img src=x onerror=alert\(1\)&#62; &#91;x&#93;\(javascript:alert\(1\)\) &#123;&#33;secrets.md&#33;&#125;(<|$)/))
+        expect(rendered.scan('href="https://rubygems.org/gems/fastlane-plugin-&#34;&#62;&#60;script&#62;"').count).to eq(2)
+      end
+    end
+
+    it "renders an ordinary plugin as before" do
+      build_score(plugin_hash("authors" => "Jane Doe, John Doe")) do |score|
+        rendered = render(score)
+
+        expect(rendered).to include('<h3 id="example"><a href="https://example.com/fastlane-plugin-example" target="_blank"><code>example</code></a></h3>')
+        expect(rendered).to include('<p class="via-text">via Jane Doe, John Doe</p>')
+        expect(rendered).to include("\n> An example plugin\n")
+      end
+    end
+  end
+
   describe "#log_score" do
     it "gives the points once per order of magnitude, without a cap" do
       build_score(plugin_hash) do |score|
@@ -244,11 +316,77 @@ describe Fastlane::Internal::Docs::PluginScores::FastlanePluginScore do
         expect { fetch_github_data { |score| } }.to raise_error(/GitHub returned 403/)
       end
 
-      it "raises when the contributors request fails" do
+      it "raises on a 403 with no rate limit left" do
         stub_repo
-        stub_contributors(status: 403, body: "{}")
+        stub_contributors(status: 403, body: "{}", headers: { "X-RateLimit-Remaining" => "0" })
 
         expect { fetch_github_data { |score| } }.to raise_error(/GitHub returned 403/)
+      end
+
+      it "raises on a secondary rate limit, which sends Retry-After" do
+        stub_repo
+        stub_contributors(status: 403, body: "{}", headers: { "Retry-After" => "60" })
+
+        expect { fetch_github_data { |score| } }.to raise_error(/GitHub returned 403/)
+      end
+
+      it "raises on a bad token instead of skipping every plugin" do
+        stub_request(:get, api_url).to_return(status: 401, body: { "message" => "Bad credentials" }.to_json)
+
+        expect { fetch_github_data { |score| } }.to raise_error(/GitHub returned 401 .* - Bad credentials/)
+      end
+
+      it "raises on a 429" do
+        stub_repo
+        stub_contributors(status: 429, body: "{}")
+
+        expect { fetch_github_data { |score| } }.to raise_error(/GitHub returned 429/)
+      end
+
+      it "raises on a server error" do
+        stub_request(:get, api_url).to_return(status: 502, body: "Bad Gateway")
+
+        expect { fetch_github_data { |score| } }.to raise_error(/GitHub returned 502/)
+      end
+
+      it "skips a repo GitHub refuses, keeping its cached stats and fetching it again next time" do
+        stub_repo
+        stub_contributors(status: 403, body: { "message" => "Resource not accessible by integration" }.to_json)
+
+        fetch_github_data do |score|
+          expect(score.data).to include(github_stars: 99, github_contributors: 3)
+          expect(score.cache[score.name]).to include(github_stars: 99, github_contributors: 3)
+          expect(score.cache[score.name]).not_to have_key(:cache_version)
+        end
+      end
+
+      it "skips a refused repo before fetching its contributors" do
+        stub_request(:get, api_url).to_return(status: 451, body: { "message" => "Repository access blocked" }.to_json)
+
+        fetch_github_data do |score|
+          expect(score.data[:github_stars]).to eq(99)
+          expect(a_request(:get, contributors_url)).not_to have_been_made
+        end
+      end
+
+      it "logs GitHub's message and headers when it skips a repo" do
+        stub_repo
+        stub_contributors(status: 403,
+                          body: { "message" => "Resource not accessible by integration" }.to_json,
+                          headers: { "X-RateLimit-Remaining" => "4800", "X-Accepted-GitHub-Permissions" => "metadata=read" })
+
+        fetch_github_data do |score|
+          expect(score).to have_received(:puts).with(
+            "Skipping GitHub data for #{score.name}: GitHub returned 403 for #{api_url}/contributors - " \
+            "Resource not accessible by integration - x-ratelimit-remaining: 4800, x-accepted-github-permissions: metadata=read"
+          )
+        end
+      end
+
+      it "includes a body that is not JSON in the error" do
+        stub_request(:get, api_url).to_return(status: 502, body: "<html>bad gateway</html>")
+
+        expect { fetch_github_data { |score| } }.to raise_error(%r{GitHub returned 502 .* - <html>bad gateway</html>})
       end
 
       it "counts contributors from the last page link" do
